@@ -35,6 +35,8 @@ export function readingContent(blocks) {
           start: start + from + segment.length - segment.trimStart().length,
           end: start + from + segment.length,
           group,
+          newLine: Math.random() < 0.35,
+          gap: Math.random() < 0.25,
         });
       }
     } else group++;
@@ -49,15 +51,29 @@ export function wrapLines({ text, styles = [], starts = [], sentenceRanges = [] 
   let line = '';
   let columns = 0;
   let start = 0;
+  let sectionStart = 0;
+  let sectionSentences = 0;
+  const ranges = new Map(sentenceRanges.map((sentence) => [sentence.start, sentence]));
   for (const { segment: sentence, index: sentenceStart } of sentences.segment(text)) {
     const sentenceText = sentence.trimEnd();
     const sentenceWidth = stringWidth(sentenceText);
-    if (line && columns + sentenceWidth > width) {
+    const range = ranges.get(sentenceStart + sentence.length - sentence.trimStart().length);
+    const shortLine = columns < Math.min(40, width * 0.4);
+    const sectionLines = lines.length - sectionStart + (line ? 1 : 0);
+    const gap = range && line && (sectionLines >= 3 || (sectionSentences >= 2 && !shortLine && range.gap));
+    const newLine = range && !shortLine && (sectionSentences >= 2 || range.newLine);
+    if (line && (gap || newLine || columns + sentenceWidth > width)) {
       lines.push({ text: line, start });
       line = '';
       columns = 0;
       start = sentenceStart;
     }
+    if (gap) {
+      lines.push({ text: '', start: sentenceStart });
+      sectionStart = lines.length;
+      sectionSentences = 0;
+    }
+    if (range) sectionSentences++;
     for (const { segment, index: offset } of graphemes.segment(sentence)) {
       const index = sentenceStart + offset;
       if (segment === '\n') {
@@ -65,10 +81,11 @@ export function wrapLines({ text, styles = [], starts = [], sentenceRanges = [] 
         line = '';
         columns = 0;
         start = index + segment.length;
+        sectionStart = lines.length;
+        sectionSentences = 0;
         continue;
       }
       const size = stringWidth(segment);
-      if (columns + size > width && offset >= sentenceText.length) continue;
       if (columns + size > width && line) {
         lines.push({ text: line, start });
         line = '';

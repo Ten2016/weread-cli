@@ -237,6 +237,50 @@ export class Books {
     return capture.content.blocks;
   }
 
+  async webChapterContent(index) {
+    const seen = new Set();
+    const readPage = async (button) => {
+      if (button) {
+        await this.reader.evaluate(() => {
+          window.__terminalReader.content = null;
+          window.__terminalReader.error = null;
+        });
+        await button.click();
+      }
+      const blocks = await this.webContent();
+      await this.reader.locator('.readerFooter').waitFor({ state: 'visible' });
+      if (await this.reader.locator('.readerFooter_needPay, .readerFooter_trial_end').first().isVisible()) {
+        throw new Error('网页出现付费或试读结束提示，未保存不完整正文，请确认阅读权限。');
+      }
+      await this.reader.evaluate(() => window.scrollTo(0, 0));
+      const selected = await this.reader
+        .locator('.readerCatalog_list_item')
+        .evaluateAll((items) => items.findIndex((item) => item.classList.contains('readerCatalog_list_item_selected')));
+      if (selected !== index) throw new Error('读取分页时网页章节发生变化，未保存不完整正文，请重新加载本章。');
+      const signature = JSON.stringify(blocks);
+      if (seen.has(signature)) throw new Error('网页分页正文重复，未保存不完整正文，请重新加载本章。');
+      seen.add(signature);
+      return blocks;
+    };
+    const previous = this.reader.getByRole('button', { name: '上一页', exact: true });
+    const next = this.reader.getByRole('button', { name: '下一页', exact: true });
+    let blocks = await readPage();
+    while (await previous.isVisible()) blocks = await readPage(previous);
+    seen.clear();
+    seen.add(JSON.stringify(blocks));
+    const content = [...blocks];
+    while (await next.isVisible()) {
+      blocks = await readPage(next);
+      content.push(...blocks);
+    }
+    const end = this.reader.getByRole('button', { name: '下一章', exact: true });
+    const bookEnd = this.reader.locator('.readerFooter_ending');
+    if (!(await end.isVisible()) && !(index === this.web.chapters.length - 1 && (await bookEnd.isVisible()))) {
+      throw new Error('尚未确认网页已到章末，未保存不完整正文，请确认阅读权限后重新加载本章。');
+    }
+    return content;
+  }
+
   async webChapter(uid, { readContent = true } = {}) {
     const index = this.web.chapters.findIndex((chapter) => String(chapter.uid) === String(uid));
     if (index < 0) throw new Error('网页目录中未找到当前章节，请刷新书籍列表。');
@@ -245,7 +289,7 @@ export class Books {
       items.findIndex((item) => item.classList.contains('readerCatalog_list_item_selected')),
     );
     if (selected === index) {
-      return readContent ? this.webContent() : undefined;
+      return readContent ? this.webChapterContent(index) : undefined;
     }
     if (!(await catalog.first().isVisible())) {
       await this.reader.getByRole('button', { name: '目录', exact: true }).first().click();
@@ -276,7 +320,7 @@ export class Books {
     } catch (error) {
       throw new Error(`已点击网页目录，但等待选中目标章节失败：${error.message.split('\n')[0]}`);
     }
-    return readContent ? this.webContent() : undefined;
+    return readContent ? this.webChapterContent(index) : undefined;
   }
 
   async chapter(index, { refresh = false } = {}) {

@@ -52,6 +52,7 @@ export async function readBook(book, books, terminal) {
     const lastLine = Math.max(0, lines.length - terminal.readingLayout.height);
     const target = Math.max(0, Math.min(lastLine, lineIndex + offset));
     if (target === lineIndex) return false;
+    lineIndex = target;
     position = lines[target].start;
     return true;
   }
@@ -67,18 +68,15 @@ export async function readBook(book, books, terminal) {
     if (!layout.sidebar) focus = 'body';
     catalogOffset = Math.max(0, Math.min(catalogOffset, selectedChapter, reading.chapters.length - layout.height));
     if (selectedChapter >= catalogOffset + layout.height) catalogOffset = selectedChapter - layout.height + 1;
-    if (!lines.length || wrappedWidth !== layout.width) {
+    const reflow = !lines.length || wrappedWidth !== layout.width;
+    if (reflow) {
       lines = wrapLines(content, layout.width);
       wrappedWidth = layout.width;
     }
     const lastLine = Math.max(0, lines.length - layout.height);
-    lineIndex = Math.max(
-      0,
-      Math.min(
-        lastLine,
-        lines.findLastIndex((line) => line.start <= position),
-      ),
-    );
+    // 显示空行与下一句共享原文位置，仅在重排时按原文位置重新定位。
+    if (reflow) lineIndex = lines.findLastIndex((line) => line.start <= position);
+    lineIndex = Math.max(0, Math.min(lastLine, lineIndex));
     if (!Number.isFinite(position)) position = lines[lineIndex].start;
     const chapter = reading.chapters[reading.index];
     if (chapter && reading.blocks.length && !reading.message)
@@ -149,6 +147,10 @@ export async function readBook(book, books, terminal) {
         } else if (focus === 'body' && ['↑', '↓'].includes(command)) {
           const direction = command === '↑' ? -1 : 1;
           if (!moveBody(direction * terminal.readingLayout.height)) {
+            if (direction > 0 && reading.message) {
+              message = '本章尚未完整加载，请输入 r 重新加载，或从目录选择章节。';
+              continue;
+            }
             const next = reading.index + direction;
             if (next < 0 || next >= reading.chapters.length)
               message = direction > 0 ? '已到全书末尾。' : '已到全书开头。';

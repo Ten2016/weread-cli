@@ -4,6 +4,7 @@ import { DATA, writeJson } from './storage.js';
 
 const ROOT = join(DATA, 'cache');
 const INDEX = join(ROOT, 'index.json');
+const VERSION = 1;
 const key = (value) => Buffer.from(String(value)).toString('base64url');
 
 async function read(file, fallback) {
@@ -21,6 +22,7 @@ export class Cache {
 
   async list(userId) {
     const index = await read(INDEX, { lastUserId: '', books: {} });
+    if (index.version !== VERSION) return [];
     const owner = userId || index.lastUserId;
     return Object.values(index.books[owner] || {}).map((book) => ({ ...book, cacheUserId: owner }));
   }
@@ -30,8 +32,8 @@ export class Cache {
     const file = join(ROOT, key(userId), `${key(bookId)}.json`);
     if (this.loaded?.file === file) return this.loaded.value;
     const value = await read(file, null);
-    this.loaded = value ? { file, value } : null;
-    return value;
+    this.loaded = value?.version === VERSION ? { file, value } : null;
+    return this.loaded?.value || null;
   }
 
   removeChapter(userId, bookId, uid) {
@@ -75,6 +77,7 @@ export class Cache {
           readingProgress: book.readingProgress ?? cloud?.progress ?? null,
         };
         const value = {
+          version: VERSION,
           book: metadata,
           chapters,
           cloud,
@@ -82,7 +85,8 @@ export class Cache {
         };
         await writeJson(file, value);
         this.loaded = { file, value };
-        const catalog = await read(INDEX, { lastUserId: '', books: {} });
+        let catalog = await read(INDEX, null);
+        if (catalog?.version !== VERSION) catalog = { version: VERSION, lastUserId: '', books: {} };
         catalog.lastUserId = userId;
         catalog.books[userId] = { ...catalog.books[userId], [book.id]: metadata };
         await writeJson(INDEX, catalog);
