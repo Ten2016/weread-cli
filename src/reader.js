@@ -40,7 +40,7 @@ export async function readBook(book, books, terminal) {
     try {
       reading = await books.chapter(index);
     } catch (error) {
-      reading = { ...reading, index, blocks: [], fromCache: false, message: error.message };
+      reading = { ...reading, index, blocks: [], fromCache: false, integrity: null, message: error.message };
     }
     message = reading.message || '';
     position = nextPosition;
@@ -81,7 +81,11 @@ export async function readBook(book, books, terminal) {
     const chapter = reading.chapters[reading.index];
     if (chapter && reading.blocks.length && !reading.message)
       bookmark = { chapterUid: chapter.uid, position: lines[lineIndex].start };
-    const title = chapter?.title || '正文';
+    const { integrity } = reading;
+    const status = integrity?.status || '未加载';
+    const title = `[${status}] ${chapter?.title || '正文'}`;
+    const notice = message || reading.message || reading.warning;
+    const detail = integrity && `${integrity.suspect ? '按 r 重试 · ' : ''}${integrity.detail}`;
     const heading = terminal.showCatalog
       ? `${title} · ${reading.index + 1}/${reading.chapters.length} 章 · ${lineIndex + 1}–${Math.min(lines.length, lineIndex + layout.height)}/${lines.length} 行`
       : title;
@@ -102,7 +106,7 @@ export async function readBook(book, books, terminal) {
         { focus, selected: selectedChapter, offset: catalogOffset },
       ),
       help,
-      message || reading.warning || '',
+      (integrity?.suspect ? [detail, notice] : [notice, detail]).filter(Boolean).join(' · '),
       { startedAt },
     );
   }

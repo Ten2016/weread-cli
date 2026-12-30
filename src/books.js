@@ -4,19 +4,52 @@ import { loadProgress } from './progress.js';
 
 const SYNC_WARNING = '本地阅读不受影响，网页章节未能更新：';
 
-function hasPreviewEnding(blocks) {
-  return blocks.at(-1)?.text.trimEnd().endsWith('...');
-}
+function checkChapter(blocks, { wordCount, sections }) {
+  const compact = (text) => text.replace(/[\s\u200b-\u200d\ufeff]/gu, '');
+  const titles = sections?.map(compact).filter(Boolean) ?? [];
+  const positions = new Map(titles.map((title) => [title, []]));
+  let actual = 0;
+  for (const block of blocks) {
+    const text = block.text.replace(/\[图片(?:：[^\]\n]*)?\]/g, '');
+    for (const line of text.split('\n')) {
+      const value = compact(line);
+      if (value) positions.get(value)?.push(actual);
+      actual += [...value].length;
+    }
+  }
 
-function isIncomplete(blocks, { wordCount, anchors }) {
-  const ellipsis = hasPreviewEnding(blocks);
-  const first = anchors?.[0]?.title;
-  const last = anchors?.at(-1)?.title;
-  const hasSections = first && last && first !== last;
-  if (!wordCount || (!ellipsis && !hasSections)) return false;
-  // 网页字数与提取字符数口径不同，明显偏短时还需有截断痕迹。
-  const text = blocks.map((block) => block.text).join('');
-  return text.length < wordCount / 2 && (ellipsis || (text.includes(first) && !text.includes(last)));
+  // 同名小节必须分别匹配，正文中提到标题不能代替独立的小节标题。
+  let previous = -1;
+  let outOfOrder = false;
+  const missing = [];
+  for (const title of titles) {
+    const position = positions.get(title).shift();
+    if (position === undefined) missing.push(title);
+    else {
+      if (position < previous) outOfOrder = true;
+      previous = position;
+    }
+  }
+
+  const expected = Number(wordCount);
+  const known = Number.isFinite(expected) && expected > 0;
+  const counts = known ? `官方 ${expected} 字，提取 ${actual} 字` : `无官方字数，提取 ${actual} 字`;
+  const issues = [];
+  // 官方字数与去除图片占位、空白后的字符数口径有差异。
+  if (known && Math.abs(actual - expected) > expected * 0.05) issues.push(actual < expected ? '字数偏少' : '字数偏多');
+  if (!blocks.length) issues.push('正文为空');
+  if (!known && blocks.at(-1)?.text.trimEnd().endsWith('...')) issues.push('疑似截断');
+  if (outOfOrder) issues.push('小节顺序异常');
+  if (missing.length) issues.push(`缺 ${missing.length} 节「${missing[0]}」${missing.length > 1 ? '等' : ''}`);
+  if (issues.length) return { status: '正文可疑', suspect: true, detail: `${counts} · ${issues.join('，')}` };
+  const sectionsKnown = titles.length === sections?.length;
+  if (!known || !sectionsKnown) {
+    return {
+      status: '无法完整校验',
+      detail: counts + (sectionsKnown ? '' : ' · 小节信息不足'),
+    };
+  }
+  return { status: '校验通过', detail: counts + (titles.length ? ` · ${titles.length} 个小节顺序相符` : '') };
 }
 
 // 在网页上下文中执行。滚动和翻页会让选中项移到本章的小节。
@@ -181,7 +214,7 @@ export class Books {
     } catch (error) {
       const available = cached ? chapters.findIndex((chapter) => cached.content?.[chapter.uid]?.length) : -1;
       if (available >= 0) {
-        this.current.warning = '上次阅读的章节尚无可用缓存，已打开本机缓存的章节。';
+        this.current.warning = `上次阅读的章节加载失败，已打开其他缓存章节。${error.message}`;
         return this.chapter(available);
       }
       return { ...this.current, blocks: [], fromCache: false, message: error.message };
@@ -218,6 +251,8 @@ export class Books {
       uid: chapter.chapterUid,
       title: chapter.title,
       level: chapter.level || 1,
+      wordCount: chapter.wordCount,
+      sections: chapter.anchors?.map((anchor) => anchor.title ?? ''),
     }));
     // 网页把章内锚点也列为目录行，终端和缓存仍以 chapterUid 为单位。
     const catalogOffsets = [0];
@@ -229,7 +264,6 @@ export class Books {
       bookId: book.id,
       chapters,
       catalogOffsets,
-      chapterInfos: meta.chapterInfos,
       cloud: progress
         ? {
             chapterUid: progress.chapterUid,
@@ -317,9 +351,8 @@ export class Books {
     if (!(await end.isVisible()) && !(index === this.web.chapters.length - 1 && (await bookEnd.isVisible()))) {
       throw new Error('尚未确认网页已到章末，未保存不完整正文，请确认阅读权限后重新加载本章。');
     }
-    const info = this.web.chapterInfos[index];
-    if (isIncomplete(content, info)) return null;
-    return { blocks: content, wordCount: info.wordCount };
+    const chapter = this.web.chapters[index];
+    return { blocks: content, chapter, integrity: checkChapter(content, chapter) };
   }
 
   async webChapter(uid, { readContent = true } = {}) {
@@ -353,15 +386,47 @@ export class Books {
     return readContent ? this.webChapterContent(index, range) : undefined;
   }
 
+  async supplementCatalog() {
+    await this.session.ready;
+    if (!this.session.authenticated || this.session.userId !== this.current.userId) return false;
+    await this.syncTask;
+    try {
+      await this.ensureWeb(this.current.book);
+    } catch {
+      // 目录不可用时仍可离线阅读，按已有信息标明校验状态。
+      return false;
+    }
+    // 旧目录顺序可能不同，按 UID 一次补齐，避免每打开一章都重写整本缓存。
+    const byUid = new Map(this.web.chapters.map((item) => [String(item.uid), item]));
+    let changed = false;
+    for (const chapter of this.current.chapters) {
+      const info = byUid.get(String(chapter.uid));
+      if (!info) continue;
+      if (!chapter.sections && info.sections) {
+        chapter.sections = info.sections;
+        changed = true;
+      }
+      if (!chapter.wordCount && info.wordCount) {
+        chapter.wordCount = info.wordCount;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   async fetchChapter(uid, refresh) {
     await this.syncTask;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (refresh || attempt) this.web = null;
+    if (refresh) this.web = null;
+    await this.ensureWeb(this.current.book);
+    const result = await this.webChapter(uid);
+    if (!result.integrity.suspect) return result;
+    this.web = null;
+    try {
       await this.ensureWeb(this.current.book);
-      const result = await this.webChapter(uid);
-      if (result) return result;
+      return await this.webChapter(uid);
+    } catch (error) {
+      throw new Error(`正文可疑，${result.integrity.detail}。重新加载失败：${error.message}`);
     }
-    throw new Error('网页仅返回部分正文，未更新缓存。请确认阅读权限后按 r 重试。');
   }
 
   async chapter(index, { refresh = false } = {}) {
@@ -370,38 +435,42 @@ export class Books {
     const uid = chapter.uid;
     const cached = refresh ? null : await this.cache.get(this.current.userId, this.current.book.id);
     let blocks = cached?.content?.[uid];
-    // 旧缓存没有章节字数，只有疑似试读片段需要重新从网页核实。
-    const suspect =
-      Array.isArray(blocks) &&
-      (chapter.wordCount
-        ? isIncomplete(blocks, chapter)
-        : hasPreviewEnding(blocks) && blocks.every((block) => block.type === 'text'));
-    const fromCache = Array.isArray(blocks) && !suspect;
-    if (!fromCache) {
+    let fromCache = Array.isArray(blocks);
+    const enriched = fromCache && (!chapter.sections || !chapter.wordCount) && (await this.supplementCatalog());
+    let integrity = fromCache && checkChapter(blocks, chapter);
+    if (!fromCache || integrity.suspect) {
       try {
         const result = await this.fetchChapter(uid, refresh);
+        if (result.integrity.suspect && (refresh || fromCache)) {
+          throw new Error(`重试后正文仍可疑，未更新缓存。${result.integrity.detail}`);
+        }
         blocks = result.blocks;
-        chapter.wordCount = result.wordCount;
+        integrity = result.integrity;
+        fromCache = false;
+        chapter.wordCount = result.chapter.wordCount;
+        chapter.sections = result.chapter.sections;
       } catch (error) {
-        if (!suspect) throw error;
+        if (!fromCache) throw error;
         return {
           ...this.current,
           index,
           blocks,
-          fromCache: true,
-          message: `缓存可能不完整，重新获取失败：${error.message}`,
+          fromCache,
+          integrity,
+          warning: `缓存可疑，重新获取失败：${error.message}`,
         };
       }
       if (this.current.warning?.startsWith(SYNC_WARNING)) this.current.warning = '';
     }
-    this.current = { ...this.current, index, blocks, fromCache };
-    if (!fromCache) {
+    this.current = { ...this.current, index, blocks, fromCache, integrity };
+    if ((!fromCache || enriched) && !integrity.suspect) {
       try {
         await this.cache.put(this.current);
       } catch (error) {
         this.current.warning = `正文已加载，但缓存保存失败：${error.message}`;
       }
-    } else this.queueSync(uid);
+    }
+    if (fromCache) this.queueSync(uid);
     return this.current;
   }
 
