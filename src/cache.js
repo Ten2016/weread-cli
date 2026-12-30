@@ -1,4 +1,4 @@
-import { mkdir, readFile, chmod } from 'node:fs/promises';
+import { mkdir, readFile, chmod, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DATA, writeJson } from './storage.js';
 
@@ -6,6 +6,7 @@ const ROOT = join(DATA, 'cache');
 const INDEX = join(ROOT, 'index.json');
 const VERSION = 1;
 const key = (value) => Buffer.from(String(value)).toString('base64url');
+const bookFile = (userId, bookId) => join(ROOT, key(userId), `${key(bookId)}.json`);
 
 async function read(file, fallback) {
   try {
@@ -29,25 +30,31 @@ export class Cache {
 
   async get(userId, bookId) {
     if (!userId) return null;
-    const file = join(ROOT, key(userId), `${key(bookId)}.json`);
+    const file = bookFile(userId, bookId);
     if (this.loaded?.file === file) return this.loaded.value;
     const value = await read(file, null);
     this.loaded = value?.version === VERSION ? { file, value } : null;
     return this.loaded?.value || null;
   }
 
-  removeChapter(userId, bookId, uid) {
+  removeBook(userId, bookId) {
     const operation = this.pending
       .catch(() => {})
       .then(async () => {
-        const cached = await this.get(userId, bookId);
-        if (!cached?.content || !Object.hasOwn(cached.content, uid)) return;
-        const content = { ...cached.content };
-        delete content[uid];
-        const file = join(ROOT, key(userId), `${key(bookId)}.json`);
-        const value = { ...cached, content };
-        await writeJson(file, value);
-        this.loaded = { file, value };
+        const catalog = await read(INDEX, null);
+        const books = catalog?.books?.[userId];
+        if (catalog?.version !== VERSION || !books || !Object.hasOwn(books, bookId)) {
+          throw new Error('缓存列表已变化，请按 r 刷新。');
+        }
+        const file = bookFile(userId, bookId);
+        await rm(file, { force: true });
+        if (this.loaded?.file === file) this.loaded = null;
+        delete books[bookId];
+        try {
+          await writeJson(INDEX, catalog);
+        } catch {
+          throw new Error('本书缓存文件已清除，列表更新失败，请重新执行清除操作。');
+        }
       });
     this.pending = operation;
     return operation;
@@ -65,7 +72,7 @@ export class Cache {
           await mkdir(path, { recursive: true, mode: 0o700 });
           await chmod(path, 0o700);
         }
-        const file = join(directory, `${key(book.id)}.json`);
+        const file = bookFile(userId, book.id);
         const old = await this.get(userId, book.id);
         const metadata = {
           id: book.id,

@@ -138,7 +138,7 @@ export async function readBook(book, books, terminal) {
           await books.add(book);
           message = '已在书架中。';
         } else if (command === 'r') {
-          terminal.busy('正在清除本章缓存并重新加载…');
+          terminal.busy('正在从网页重新加载本章…');
           reading = await books.chapter(reading.index, { refresh: true });
           updateContent();
           message = reading.warning || '本章已从网页重新加载。';

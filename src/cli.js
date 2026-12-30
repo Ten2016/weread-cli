@@ -77,7 +77,7 @@ async function list(kind, keyword = '') {
     terminal.screen(
       `${title} · ${loginLabel()} · ${fromCache ? '使用缓存' : '未使用缓存'}`,
       terminal.bookLines(items, selected, offset, readingTimes),
-      '↑/↓ 选择 · ←/→ 翻页 · 回车 阅读 · a 加书架 · r 刷新 · Esc 返回 · q 退出',
+      `↑/↓ 选择 · ←/→ 翻页 · 回车 阅读${kind === 'cache' ? ' · d 清除本书缓存' : ''} · a 加书架 · r 刷新 · Esc 返回 · q 退出`,
       message,
     );
   }
@@ -110,7 +110,30 @@ async function list(kind, keyword = '') {
     try {
       if (command === 'r') await load(true);
       else if (['↑', '↓', '←', '→'].includes(command)) await navigate(command);
-      else {
+      else if (kind === 'cache' && command === 'd') {
+        const book = items[selected];
+        if (!book) {
+          message = '暂无可清除的本地缓存。';
+          continue;
+        }
+        const answer = await terminal.ask(() =>
+          terminal.screen(
+            '清除本书缓存',
+            [
+              `《${book.title}》${book.author ? ` — ${book.author}` : ''}`,
+              '将清除本书目录和所有已缓存章节，保留阅读进度和云端书架。',
+            ],
+            '输入 y 并回车确认 · 其他输入取消 · q 退出',
+          ),
+        );
+        if (answer.toLowerCase() !== 'y') {
+          message = '已取消清除。';
+          continue;
+        }
+        await books.clearCache(book);
+        items.splice(selected, 1);
+        message = `已清除《${book.title}》的本地缓存。`;
+      } else {
         const match = /^(a\s+)?(\d+)$/.exec(command);
         const index = command === '' || command === 'a' ? selected : match ? Number(match[2]) - 1 : -1;
         if (index < 0 || index >= items.length) message = '请使用方向键选择书籍，回车阅读，或输入有效书籍编号。';

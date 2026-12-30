@@ -4,6 +4,31 @@ import { loadProgress } from './progress.js';
 
 const SYNC_WARNING = '本地阅读不受影响，网页章节未能更新：';
 
+function hasPreviewEnding(blocks) {
+  return blocks.at(-1)?.text.trimEnd().endsWith('...');
+}
+
+function isIncomplete(blocks, { wordCount, anchors }) {
+  const ellipsis = hasPreviewEnding(blocks);
+  const first = anchors?.[0]?.title;
+  const last = anchors?.at(-1)?.title;
+  const hasSections = first && last && first !== last;
+  if (!wordCount || (!ellipsis && !hasSections)) return false;
+  // 网页字数与提取字符数口径不同，明显偏短时还需有截断痕迹。
+  const text = blocks.map((block) => block.text).join('');
+  return text.length < wordCount / 2 && (ellipsis || (text.includes(first) && !text.includes(last)));
+}
+
+// 在网页上下文中执行。滚动和翻页会让选中项移到本章的小节。
+function isChapterSelected({ start, end, count }) {
+  const items = document.querySelectorAll('.readerCatalog_list_item');
+  if (items.length !== count) return false;
+  for (let i = start; i < end; i++) {
+    if (items[i].classList.contains('readerCatalog_list_item_selected')) return true;
+  }
+  return false;
+}
+
 function normalize(book, inShelf = false, progress = null) {
   const readTime = Number(progress?.updateTime);
   const started = progress?.chapterUid > 0 || progress?.chapterOffset > 0 || progress?.progress > 0;
@@ -118,6 +143,13 @@ export class Books {
     return this.cache.list(this.session.userId);
   }
 
+  async clearCache(book) {
+    if (!book.cacheUserId || (this.session.userId && this.session.userId !== book.cacheUserId)) {
+      throw new Error('缓存所属账号与当前账号不一致，请按 r 刷新。');
+    }
+    await this.cache.removeBook(book.cacheUserId, book.id);
+  }
+
   async open(book) {
     await this.closeReader();
     const localBook = (await this.cached()).find((item) => item.id === book.id);
@@ -187,10 +219,17 @@ export class Books {
       title: chapter.title,
       level: chapter.level || 1,
     }));
+    // 网页把章内锚点也列为目录行，终端和缓存仍以 chapterUid 为单位。
+    const catalogOffsets = [0];
+    for (const chapter of meta.chapterInfos) {
+      catalogOffsets.push(catalogOffsets.at(-1) + 1 + (chapter.anchors?.length ?? 0));
+    }
     const progress = meta.progress?.book;
     this.web = {
       bookId: book.id,
       chapters,
+      catalogOffsets,
+      chapterInfos: meta.chapterInfos,
       cloud: progress
         ? {
             chapterUid: progress.chapterUid,
@@ -206,7 +245,9 @@ export class Books {
     let capture;
     try {
       await this.reader.waitForFunction(
-        () => window.__terminalReader?.content || window.__terminalReader?.error,
+        () =>
+          window.__terminalReader?.error ||
+          (window.__terminalReader?.content && document.querySelector('.readerFooter')?.getClientRects().length),
         null,
         { timeout: 20000 },
       );
@@ -214,7 +255,7 @@ export class Books {
     } catch (error) {
       const reason =
         error.name === 'TimeoutError'
-          ? '等待网页正文 20 秒超时，尚未捕获到排版内容'
+          ? '等待网页正文和页脚加载 20 秒超时'
           : `读取网页正文失败：${error.message.split('\n')[0]}`;
       let loginError = '';
       try {
@@ -237,7 +278,7 @@ export class Books {
     return capture.content.blocks;
   }
 
-  async webChapterContent(index) {
+  async webChapterContent(index, range) {
     const seen = new Set();
     const readPage = async (button) => {
       if (button) {
@@ -248,15 +289,13 @@ export class Books {
         await button.click();
       }
       const blocks = await this.webContent();
-      await this.reader.locator('.readerFooter').waitFor({ state: 'visible' });
       if (await this.reader.locator('.readerFooter_needPay, .readerFooter_trial_end').first().isVisible()) {
         throw new Error('网页出现付费或试读结束提示，未保存不完整正文，请确认阅读权限。');
       }
       await this.reader.evaluate(() => window.scrollTo(0, 0));
-      const selected = await this.reader
-        .locator('.readerCatalog_list_item')
-        .evaluateAll((items) => items.findIndex((item) => item.classList.contains('readerCatalog_list_item_selected')));
-      if (selected !== index) throw new Error('读取分页时网页章节发生变化，未保存不完整正文，请重新加载本章。');
+      if (!(await this.reader.evaluate(isChapterSelected, range))) {
+        throw new Error('读取分页时网页章节发生变化，未保存不完整正文，请重新加载本章。');
+      }
       const signature = JSON.stringify(blocks);
       if (seen.has(signature)) throw new Error('网页分页正文重复，未保存不完整正文，请重新加载本章。');
       seen.add(signature);
@@ -278,66 +317,81 @@ export class Books {
     if (!(await end.isVisible()) && !(index === this.web.chapters.length - 1 && (await bookEnd.isVisible()))) {
       throw new Error('尚未确认网页已到章末，未保存不完整正文，请确认阅读权限后重新加载本章。');
     }
-    return content;
+    const info = this.web.chapterInfos[index];
+    if (isIncomplete(content, info)) return null;
+    return { blocks: content, wordCount: info.wordCount };
   }
 
   async webChapter(uid, { readContent = true } = {}) {
     const index = this.web.chapters.findIndex((chapter) => String(chapter.uid) === String(uid));
     if (index < 0) throw new Error('网页目录中未找到当前章节，请刷新书籍列表。');
     const catalog = this.reader.locator('.readerCatalog_list_item');
-    const selected = await catalog.evaluateAll((items) =>
-      items.findIndex((item) => item.classList.contains('readerCatalog_list_item_selected')),
-    );
-    if (selected === index) {
-      return readContent ? this.webChapterContent(index) : undefined;
+    const offsets = this.web.catalogOffsets;
+    const range = { start: offsets[index], end: offsets[index + 1], count: offsets.at(-1) };
+    if (await this.reader.evaluate(isChapterSelected, range)) {
+      return readContent ? this.webChapterContent(index, range) : undefined;
     }
     if (!(await catalog.first().isVisible())) {
       await this.reader.getByRole('button', { name: '目录', exact: true }).first().click();
     }
     await catalog.first().waitFor({ state: 'visible' });
-    if ((await catalog.count()) !== this.web.chapters.length) {
+    if ((await catalog.count()) !== range.count) {
       throw new Error('网页目录与章节数据不一致，请返回书籍列表重新打开。');
     }
-    const alreadySelected = await catalog
-      .nth(index)
-      .evaluate((item) => item.classList.contains('readerCatalog_list_item_selected'));
-    if (!alreadySelected) {
+    if (!(await this.reader.evaluate(isChapterSelected, range))) {
       await this.reader.evaluate(() => {
         window.__terminalReader.content = null;
         window.__terminalReader.error = null;
       });
     }
-    await catalog.nth(index).click();
+    await catalog.nth(range.start).click();
     try {
-      await this.reader.waitForFunction(
-        (target) =>
-          Array.from(document.querySelectorAll('.readerCatalog_list_item')).findIndex((item) =>
-            item.classList.contains('readerCatalog_list_item_selected'),
-          ) === target,
-        index,
-        { timeout: 15000 },
-      );
+      await this.reader.waitForFunction(isChapterSelected, range, { timeout: 15000 });
     } catch (error) {
       throw new Error(`已点击网页目录，但等待选中目标章节失败：${error.message.split('\n')[0]}`);
     }
-    return readContent ? this.webChapterContent(index) : undefined;
+    return readContent ? this.webChapterContent(index, range) : undefined;
+  }
+
+  async fetchChapter(uid, refresh) {
+    await this.syncTask;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (refresh || attempt) this.web = null;
+      await this.ensureWeb(this.current.book);
+      const result = await this.webChapter(uid);
+      if (result) return result;
+    }
+    throw new Error('网页仅返回部分正文，未更新缓存。请确认阅读权限后按 r 重试。');
   }
 
   async chapter(index, { refresh = false } = {}) {
     if (index < 0 || index >= this.current.chapters.length) throw new Error('已经到达书籍边界。');
-    const uid = this.current.chapters[index].uid;
+    const chapter = this.current.chapters[index];
+    const uid = chapter.uid;
     const cached = refresh ? null : await this.cache.get(this.current.userId, this.current.book.id);
     let blocks = cached?.content?.[uid];
-    const fromCache = Array.isArray(blocks);
+    // 旧缓存没有章节字数，只有疑似试读片段需要重新从网页核实。
+    const suspect =
+      Array.isArray(blocks) &&
+      (chapter.wordCount
+        ? isIncomplete(blocks, chapter)
+        : hasPreviewEnding(blocks) && blocks.every((block) => block.type === 'text'));
+    const fromCache = Array.isArray(blocks) && !suspect;
     if (!fromCache) {
-      await this.syncTask;
-      if (refresh) {
-        await this.cache.removeChapter(this.current.userId, this.current.book.id, uid);
-        // 重新打开网页，避免复用浏览器中先前提取的正文。
-        this.web = null;
+      try {
+        const result = await this.fetchChapter(uid, refresh);
+        blocks = result.blocks;
+        chapter.wordCount = result.wordCount;
+      } catch (error) {
+        if (!suspect) throw error;
+        return {
+          ...this.current,
+          index,
+          blocks,
+          fromCache: true,
+          message: `缓存可能不完整，重新获取失败：${error.message}`,
+        };
       }
-      await this.ensureWeb(this.current.book);
-      blocks = await this.webChapter(uid);
       if (this.current.warning?.startsWith(SYNC_WARNING)) this.current.warning = '';
     }
     this.current = { ...this.current, index, blocks, fromCache };
